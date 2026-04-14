@@ -7,3 +7,4 @@ __pycache__/
 .env
 skill/.git/
 skill/__pycache__/
+trace_dashboard.html

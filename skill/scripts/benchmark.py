@@ -28,6 +28,7 @@ from lib_agent import (
     cleanup_agent_sessions,
     ensure_agent_exists,
     execute_openclaw_task,
+    extract_task_trace,
     ModelValidationError,
     slugify_model,
     validate_openrouter_model,
@@ -582,6 +583,24 @@ def _log_category_summary(
     logger.info("%s", "=" * 80)
 
 
+def _load_usage_entries(output_dir: Path) -> List[Dict[str, Any]]:
+    """Load usage proxy entries from JSONL files for timing correlation."""
+    entries: List[Dict[str, Any]] = []
+    for pattern in ("*_usage.jsonl", "*_remaining_usage.jsonl"):
+        for f in sorted(output_dir.glob(pattern)):
+            try:
+                for line in f.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        entries.append(json.loads(line))
+            except OSError:
+                pass
+    # Sort by timestamp
+    entries.sort(key=lambda e: e.get("timestamp", ""))
+    if entries:
+        logger.info("Loaded %d usage proxy entries for timing correlation", len(entries))
+    return entries
+
+
 def main():
     """Main entry point for the benchmark script."""
     # Determine tasks directory
@@ -688,6 +707,13 @@ def main():
 
     runs_per_task = max(1, args.runs)
 
+    # Trace output directory: one JSONL per task under results/traces/{task_id}/
+    traces_dir = Path(args.output_dir) / "traces"
+    traces_dir.mkdir(parents=True, exist_ok=True)
+
+    # Load usage proxy entries for timing correlation (TTFT/decode)
+    _usage_entries = _load_usage_entries(Path(args.output_dir))
+
     # Incremental result writer: builds partial result JSON from completed
     # tasks so external tools can poll progress while the benchmark runs.
     incremental_dir = Path(args.output_dir)
@@ -769,6 +795,19 @@ def main():
                     "stdout": "",
                     "stderr": execution_error,
                 }
+
+            # Extract structured trace from transcript
+            if result.get("transcript"):
+                try:
+                    extract_task_trace(
+                        transcript=result["transcript"],
+                        task_id=task.task_id,
+                        usage_entries=_usage_entries,
+                        output_dir=traces_dir,
+                    )
+                except Exception as trace_exc:
+                    logger.warning("Trace extraction failed for %s: %s", task.task_id, trace_exc)
+
             try:
                 grade_kwargs = dict(
                     task=task, execution_result=result, skill_dir=skill_dir, verbose=args.verbose

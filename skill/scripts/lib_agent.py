@@ -718,6 +718,280 @@ def _extract_usage_from_transcript(transcript: List[Dict[str, Any]]) -> Dict[str
     return totals
 
 
+def _truncate(text: str, max_len: int = 100) -> str:
+    """Truncate text to max_len characters."""
+    if text is None:
+        return ""
+    text = str(text)
+    if len(text) <= max_len:
+        return text
+    return text[:max_len] + "..."
+
+
+def _format_ts(iso_str: str) -> str:
+    """Format ISO timestamp to YYYY-MM-DD hh:mm:ss.xxx."""
+    try:
+        from datetime import datetime
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        return dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
+    except Exception:
+        return iso_str
+
+
+def extract_task_trace(
+    transcript: List[Dict[str, Any]],
+    task_id: str,
+    usage_entries: List[Dict[str, Any]] | None = None,
+    output_dir: Path | None = None,
+) -> Dict[str, Any]:
+    """Extract structured trace events from a transcript.
+
+    Returns a dict with:
+      - events: list of llm_call and tool_use events
+      - summary: per-task aggregate metrics
+
+    If output_dir is given, writes trace.jsonl there.
+    """
+    events: List[Dict[str, Any]] = []
+    usage_idx = 0
+
+    # Build a map of tool_call_id -> tool_call info for matching results
+    tool_calls_pending: Dict[str, Dict[str, Any]] = {}
+
+    # Track LLM call start/end for duration computation
+    pending_llm_start: Dict[str, str] = {}  # parentId -> timestamp
+
+    for entry in transcript:
+        etype = entry.get("type")
+        if etype != "message":
+            continue
+
+        msg = entry.get("message", {})
+        role = msg.get("role", "")
+        ts = entry.get("timestamp", "")
+        msg_ts = msg.get("timestamp")
+
+        # --- User message: marks start of next LLM call ---
+        if role == "user":
+            content_blocks = msg.get("content", [])
+            prompt_text = ""
+            for block in content_blocks:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    prompt_text += block.get("text", "")
+            # Store for next assistant message
+            pending_llm_start["user"] = ts
+            pending_llm_start["prompt_preview"] = _truncate(prompt_text, 200)
+            continue
+
+        # --- Assistant message: LLM call ---
+        if role == "assistant":
+            usage = msg.get("usage", {})
+            content_blocks = msg.get("content", [])
+            stop_reason = msg.get("stopReason", "stop")
+
+            # Count tool calls in this response
+            tool_call_names = []
+            for block in content_blocks:
+                if isinstance(block, dict) and block.get("type") == "toolCall":
+                    tc_name = block.get("name", "unknown")
+                    tc_args = block.get("arguments", {})
+                    tool_call_names.append(tc_name)
+                    # Store pending tool call for result matching
+                    tc_id = block.get("id", "")
+                    if tc_id:
+                        tool_calls_pending[tc_id] = {
+                            "tool_name": tc_name,
+                            "tool_input": tc_args,
+                            "start_ts": ts,
+                        }
+
+            # Extract output text (first text block)
+            output_text = ""
+            thinking_text = ""
+            for block in content_blocks:
+                if isinstance(block, dict):
+                    if block.get("type") == "text":
+                        output_text += block.get("text", "")
+                    elif block.get("type") == "thinking":
+                        thinking_text += block.get("thinking", "")
+
+            # Get timing from usage proxy if available
+            ttft_ms = 0
+            decode_ms = 0
+            duration_ms = 0
+            if usage_entries and usage_idx < len(usage_entries):
+                ue = usage_entries[usage_idx]
+                ttft_ms = ue.get("ttft_ms", 0)
+                decode_ms = ue.get("decode_ms", 0)
+                duration_ms = ue.get("duration_ms", 0)
+                usage_idx += 1
+
+            input_tokens = usage.get("input", 0)
+            output_tokens = usage.get("output", 0)
+            cache_read = usage.get("cacheRead", 0)
+            cache_write = usage.get("cacheWrite", 0)
+            total_tokens = usage.get("totalTokens", 0)
+
+            cache_hit_rate = 0.0
+            if input_tokens > 0:
+                cache_hit_rate = round(cache_read / input_tokens, 4)
+
+            decode_throughput = 0.0
+            if decode_ms > 0 and output_tokens > 0:
+                decode_throughput = round(output_tokens / (decode_ms / 1000.0), 1)
+
+            llm_event = {
+                "type": "llm_call",
+                "agent_type": "main",
+                "model": msg.get("model", ""),
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_tokens": cache_read,
+                "cache_write_tokens": cache_write,
+                "cache_hit_rate": cache_hit_rate,
+                "input_prompt": _truncate(pending_llm_start.get("prompt_preview", "")),
+                "output_text": _truncate(output_text),
+                "thinking": _truncate(thinking_text) if thinking_text else "",
+                "tool_call_count": len(tool_call_names),
+                "tool_call_names": tool_call_names,
+                "ttft_ms": ttft_ms,
+                "decode_ms": decode_ms,
+                "total_ms": duration_ms,
+                "decode_throughput_tps": decode_throughput,
+                "start_ts": _format_ts(ts),
+                "end_ts": "",  # filled by next event or by post-processing
+                "stop_reason": stop_reason,
+            }
+            events.append(llm_event)
+            continue
+
+        # --- Tool result: tool_use event ---
+        if role == "toolResult":
+            tool_name = msg.get("toolName", "unknown")
+            tool_call_id = msg.get("toolCallId", "")
+            content_blocks = msg.get("content", [])
+            tool_output = ""
+            for block in content_blocks:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    tool_output += block.get("text", "")
+
+            # Find matching pending tool call
+            start_ts = ts
+            tool_input = {}
+            if tool_call_id in tool_calls_pending:
+                pending = tool_calls_pending.pop(tool_call_id)
+                start_ts = pending["start_ts"]
+                tool_input = pending.get("tool_input", {})
+
+            details = msg.get("details", {})
+            is_error = msg.get("isError", False) or (details.get("status") == "error")
+
+            tool_event = {
+                "type": "tool_use",
+                "agent_type": "main",
+                "tool_name": tool_name,
+                "tool_input": tool_input if not isinstance(tool_input, dict) else tool_input,
+                "tool_output": _truncate(tool_output, 500),
+                "start_ts": _format_ts(start_ts),
+                "end_ts": _format_ts(ts),
+                "is_error": is_error,
+                "error_detail": details.get("error", "") if is_error else "",
+            }
+            events.append(tool_event)
+            continue
+
+    # Compute duration_ms from timestamps if usage proxy didn't provide it
+    for i, ev in enumerate(events):
+        if ev["type"] == "llm_call" and not ev["total_ms"]:
+            # Use next event's timestamp minus current start
+            next_ts = None
+            for j in range(i + 1, len(events)):
+                if events[j].get("end_ts"):
+                    next_ts = events[j]["end_ts"]
+                    break
+            if next_ts and ev.get("start_ts"):
+                try:
+                    from datetime import datetime
+                    t1 = datetime.fromisoformat(ev["start_ts"])
+                    t2 = datetime.fromisoformat(next_ts)
+                    ev["total_ms"] = int((t2 - t1).total_seconds() * 1000)
+                except Exception:
+                    ev["total_ms"] = 0
+
+    # Compute summary
+    llm_calls = [e for e in events if e["type"] == "llm_call"]
+    tool_uses = [e for e in events if e["type"] == "tool_use"]
+    total_llm_ms = sum(e.get("total_ms", 0) for e in llm_calls)
+    total_tool_ms = sum(
+        _event_duration_ms(e) for e in tool_uses
+    )
+    total_time_ms = total_llm_ms + total_tool_ms
+
+    cache_rates = [e["cache_hit_rate"] for e in llm_calls if e["cache_hit_rate"] is not None]
+
+    sub_agent_events = [e for e in events if e.get("agent_type", "").startswith("sub-agent")]
+
+    summary = {
+        "task_id": task_id,
+        "total_events": len(events),
+        "llm_call_count": len(llm_calls),
+        "tool_call_count": len(tool_uses),
+        "sub_agent_call_count": len(sub_agent_events),
+        "total_llm_ms": total_llm_ms,
+        "total_tool_ms": total_tool_ms,
+        "total_time_ms": total_time_ms,
+        "llm_time_pct": round(total_llm_ms / total_time_ms * 100, 1) if total_time_ms > 0 else 0,
+        "tool_time_pct": round(total_tool_ms / total_time_ms * 100, 1) if total_time_ms > 0 else 0,
+        "avg_ttft_ms": round(sum(e.get("ttft_ms", 0) for e in llm_calls) / max(len(llm_calls), 1), 1),
+        "avg_decode_ms": round(sum(e.get("decode_ms", 0) for e in llm_calls) / max(len(llm_calls), 1), 1),
+        "avg_cache_hit_rate": round(sum(cache_rates) / max(len(cache_rates), 1), 4) if cache_rates else 0,
+        "min_cache_hit_rate": min(cache_rates) if cache_rates else 0,
+        "max_cache_hit_rate": max(cache_rates) if cache_rates else 0,
+        "total_input_tokens": sum(e.get("input_tokens", 0) for e in llm_calls),
+        "total_output_tokens": sum(e.get("output_tokens", 0) for e in llm_calls),
+        "total_cache_read_tokens": sum(e.get("cache_read_tokens", 0) for e in llm_calls),
+        "avg_input_length": round(
+            sum(len(e.get("input_prompt", "")) for e in llm_calls) / max(len(llm_calls), 1), 1
+        ),
+        "avg_output_length": round(
+            sum(len(e.get("output_text", "")) for e in llm_calls) / max(len(llm_calls), 1), 1
+        ),
+        "tools_used": sorted(set(e.get("tool_name", "") for e in tool_uses)),
+        "tool_call_errors": sum(1 for e in tool_uses if e.get("is_error")),
+    }
+
+    # Write trace.jsonl
+    if output_dir:
+        trace_dir = output_dir / task_id
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        trace_path = trace_dir / "trace.jsonl"
+        with open(trace_path, "w", encoding="utf-8") as f:
+            for ev in events:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            # Write summary as last line with _summary marker
+            f.write(json.dumps({"_summary": summary}, ensure_ascii=False) + "\n")
+        logger.info("Extracted %d trace events to %s", len(events), trace_path)
+
+    return {"events": events, "summary": summary}
+
+
+def _event_duration_ms(event: Dict[str, Any]) -> int:
+    """Compute duration in ms from start_ts/end_ts if total_ms is not set."""
+    if event.get("total_ms"):
+        return event["total_ms"]
+    try:
+        from datetime import datetime
+        s = event.get("start_ts", "")
+        e = event.get("end_ts", "")
+        if s and e:
+            t1 = datetime.fromisoformat(s)
+            t2 = datetime.fromisoformat(e)
+            return int((t2 - t1).total_seconds() * 1000)
+    except Exception:
+        pass
+    return 0
+
+
 def execute_openclaw_task(
     *,
     task: Task,
