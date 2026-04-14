@@ -1,0 +1,9 @@
+.claude/
+results/
+swebench_results/
+__pycache__/
+*.log
+*.html
+.env
+skill/.git/
+skill/__pycache__/
