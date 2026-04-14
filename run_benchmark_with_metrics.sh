@@ -220,7 +220,7 @@ cat > "$METADATA_FILE" <<EOF
 {
   "run_id": "$RUN_ID",
   "model": "$MODEL_ID",
-  "base_url": "$BASE_URL",
+  "base_url": "$OPENCLAW_BASE_URL",
   "suite": "$SUITE",
   "timeout_multiplier": $TIMEOUT_MULT,
   "start_time": "$START_ISO",
