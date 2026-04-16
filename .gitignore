@@ -8,3 +8,4 @@ __pycache__/
 skill/.git/
 skill/__pycache__/
 trace_dashboard.html
+swebench_dashboard.html
